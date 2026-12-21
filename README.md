@@ -6,6 +6,8 @@ A short, atmospheric arcade game. Your lantern is burning out. Steer through a w
 
 ![Lantern Drift](cover.png)
 
+<img src="screens/play1.png" width="200"> <img src="screens/play2.png" width="200"> <img src="screens/gameover.png" width="200">
+
 ## Controls
 - **Mouse / touch:** drag to steer
 - **Keyboard:** arrow keys or WASD

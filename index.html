@@ -115,7 +115,7 @@ function die() {
   if (score > best) { best = score; localStorage.setItem("ld_best", best); }
 }
 
-function update(dt) {
+let update = function (dt) {
   for (const p of parts) { p.x += p.vx * dt; p.y += p.vy * dt; p.vx *= 0.96; p.vy *= 0.96; p.life -= dt; }
   parts = parts.filter(p => p.life > 0);
   shake = Math.max(0, shake - 40 * dt);
@@ -340,7 +340,17 @@ function loop(now) {
   update(dt); draw(now);
   requestAnimationFrame(loop);
 }
-reset(); state = ST.TITLE;
+// demo mode (#demo): autopilot, used for screenshots
+const DEMO = location.hash.startsWith("#demo"), SKIP = +(location.hash.split("-")[1] || 0);
+function autopilot() {
+  const c = caveAt(depth + 120); let tx = (c.l + c.r) / 2;
+  for (const f of flies) { const dy = screenY(f.y) - player.y; if (dy > 0 && dy < 250) { tx = f.x; break; } }
+  for (const r of rocks) { const dy = screenY(r.y) - player.y; if (dy > -20 && dy < 160 && Math.abs(r.x - tx) < r.r + 30) tx = r.x > (c.l + c.r) / 2 ? r.x - r.r - 40 : r.x + r.r + 40; }
+  target.active = true; target.x = tx; target.y = H * 0.35;
+}
+if (DEMO) { muted = true; const _u = update; update = function (dt) { if (state === ST.PLAY) autopilot(); _u(dt); }; }
+reset(); state = DEMO ? ST.PLAY : ST.TITLE;
+if (DEMO && SKIP) { for (let i = 0; i < SKIP * 60 && state === ST.PLAY; i++) update(1 / 60); if (SKIP >= 999) while (state === ST.PLAY) update(1 / 60); }
 requestAnimationFrame(loop);
 </script>
 </body>
