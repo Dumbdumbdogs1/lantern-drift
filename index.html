@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Lantern Drift</title>
+<style>
+  html,body{margin:0;height:100%;background:#05060a;overflow:hidden;touch-action:none;user-select:none}
+  canvas{display:block;margin:0 auto;height:100%;max-width:100%;aspect-ratio:9/16;background:#05060a}
+</style>
+</head>
+<body>
+<canvas id="c" width="540" height="960"></canvas>
+<script>
+"use strict";
+const cv = document.getElementById("c"), ctx = cv.getContext("2d");
+const W = cv.width, H = cv.height;
+const dark = document.createElement("canvas"); dark.width = W; dark.height = H;
+const dctx = dark.getContext("2d");
+
+// ---------- audio (synthesized, no files) ----------
+let ac = null, muted = localStorage.getItem("ld_muted") === "1";
+function beep(freq, dur, type = "sine", vol = 0.08, slide = 0) {
+  if (muted) return;
+  try {
+    ac = ac || new (window.AudioContext || window.webkitAudioContext)();
+    const o = ac.createOscillator(), g = ac.createGain(), t = ac.currentTime;
+    o.type = type; o.frequency.setValueAtTime(freq, t);
+    if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(30, freq + slide), t + dur);
+    g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g).connect(ac.destination); o.start(t); o.stop(t + dur);
+  } catch (e) {}
+}
+const sfx = {
+  firefly() { beep(880, 0.12, "triangle", 0.07); setTimeout(() => beep(1320, 0.15, "triangle", 0.05), 60); },
+  crash() { beep(220, 0.5, "sawtooth", 0.08, -180); },
+  gem() { beep(660, 0.1, "square", 0.04); setTimeout(() => beep(990, 0.1, "square", 0.04), 70); setTimeout(() => beep(1480, 0.2, "square", 0.04), 140); },
+  low() { beep(140, 0.15, "sine", 0.06); }
+};
+
+// ---------- smooth noise for the cave ----------
+function hash(n) { const s = Math.sin(n * 127.1 + seed * 311.7) * 43758.5453; return s - Math.floor(s); }
+function noise(x) { const i = Math.floor(x), f = x - i, u = f * f * (3 - 2 * f); return hash(i) * (1 - u) + hash(i + 1) * u; }
+let seed = Math.random() * 1000;
+
+// ---------- state ----------
+const ST = { TITLE: 0, PLAY: 1, OVER: 2, PAUSE: 3 };
+let state = ST.TITLE, best = +localStorage.getItem("ld_best") || 0;
+let depth, speed, light, player, rocks, flies, gems, parts, nextRock, nextFly, nextGem, shake, gemCount, t0, lowWarn;
+const target = { x: W / 2, y: H * 0.35, active: false };
+const keys = {};
+
+function reset() {
+  seed = Math.random() * 1000;
+  depth = 0; speed = 150; light = 1; shake = 0; gemCount = 0; lowWarn = 0;
+  player = { x: W / 2, y: H * 0.35, vx: 0, vy: 0, r: 13 };
+  rocks = []; flies = []; gems = []; parts = [];
+  nextRock = 500; nextFly = 300; nextGem = 2500;
+  target.x = W / 2; target.y = H * 0.35;
+  t0 = performance.now();
+}
+
+// cave geometry at a world depth y (meters*10 units)
+function caveAt(y) {
+  const d = y / 1000;
+  const width = Math.max(190, 420 - d * 9) + noise(y / 900 + 50) * 60;
+  const center = W / 2 + (noise(y / 700) - 0.5) * (W - width - 40) * 0.95 + (noise(y / 230 + 9) - 0.5) * 40;
+  return { l: center - width / 2, r: center + width / 2 };
+}
+const worldY = sy => depth + (sy - player.y);   // screen y -> world y
+const screenY = wy => wy - depth + player.y;
+
+// ---------- input ----------
+function pos(e) {
+  const r = cv.getBoundingClientRect(), p = e.touches ? e.touches[0] : e;
+  return { x: (p.clientX - r.left) * W / r.width, y: (p.clientY - r.top) * H / r.height };
+}
+function down(e) {
+  e.preventDefault();
+  const p = pos(e);
+  if (p.x > W - 70 && p.y < 70) { muted = !muted; localStorage.setItem("ld_muted", muted ? "1" : "0"); return; }
+  if (state === ST.TITLE || state === ST.OVER) { if (state === ST.OVER && performance.now() - overAt < 600) return; reset(); state = ST.PLAY; }
+  else if (state === ST.PAUSE) state = ST.PLAY;
+  target.active = true; target.x = p.x; target.y = p.y;
+}
+function move(e) { if (!target.active) return; e.preventDefault(); const p = pos(e); target.x = p.x; target.y = p.y; }
+function up() { target.active = false; }
+cv.addEventListener("mousedown", down); cv.addEventListener("touchstart", down, { passive: false });
+addEventListener("mousemove", move); addEventListener("touchmove", move, { passive: false });
+addEventListener("mouseup", up); addEventListener("touchend", up);
+addEventListener("keydown", e => {
+  keys[e.key.toLowerCase()] = true;
+  if (e.key === " " || e.key === "Enter") {
+    if (state === ST.TITLE || (state === ST.OVER && performance.now() - overAt > 600)) { reset(); state = ST.PLAY; }
+    else if (state === ST.PLAY) state = ST.PAUSE; else if (state === ST.PAUSE) state = ST.PLAY;
+  }
+  if (e.key.toLowerCase() === "m") { muted = !muted; localStorage.setItem("ld_muted", muted ? "1" : "0"); }
+  if (e.key === "Escape" && state === ST.PLAY) state = ST.PAUSE;
+});
+addEventListener("keyup", e => keys[e.key.toLowerCase()] = false);
+addEventListener("blur", () => { if (state === ST.PLAY) state = ST.PAUSE; });
+
+// ---------- update ----------
+let overAt = 0;
+function burst(x, y, color, n, spd = 160) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2, s = spd * (0.3 + Math.random());
+    parts.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: 0.6 + Math.random() * 0.5, max: 1.1, color });
+  }
+}
+function die() {
+  state = ST.OVER; overAt = performance.now(); shake = 18; sfx.crash();
+  burst(player.x, player.y, "#ffcf6e", 40, 260);
+  const score = Math.floor(depth / 10);
+  if (score > best) { best = score; localStorage.setItem("ld_best", best); }
+}
+
+function update(dt) {
+  for (const p of parts) { p.x += p.vx * dt; p.y += p.vy * dt; p.vx *= 0.96; p.vy *= 0.96; p.life -= dt; }
+  parts = parts.filter(p => p.life > 0);
+  shake = Math.max(0, shake - 40 * dt);
+  if (state !== ST.PLAY) return;
+
+  speed = 150 + Math.min(260, depth / 60);
+  depth += speed * dt;
+  light -= dt * (0.055 + depth / 400000);
+  if (light < 0.25 && performance.now() - lowWarn > 900) { lowWarn = performance.now(); sfx.low(); }
+  if (light <= 0) { light = 0; die(); return; }
+
+  // movement: pointer target or keys
+  let ax = 0, ay = 0;
+  if (keys["arrowleft"] || keys["a"]) ax -= 1;
+  if (keys["arrowright"] || keys["d"]) ax += 1;
+  if (keys["arrowup"] || keys["w"]) ay -= 1;
+  if (keys["arrowdown"] || keys["s"]) ay += 1;
+  if (ax || ay) { player.vx += ax * 2200 * dt; player.vy += ay * 2200 * dt; target.active = false; }
+  else if (target.active) { player.vx += (target.x - player.x) * 18 * dt; player.vy += (target.y - player.y) * 18 * dt; }
+  player.vx *= Math.pow(0.0025, dt); player.vy *= Math.pow(0.0025, dt);
+  player.x += player.vx * dt;
+  player.y = Math.min(H * 0.75, Math.max(H * 0.15, player.y + player.vy * dt));
+
+  // walls
+  const c = caveAt(depth);
+  if (player.x - player.r < c.l || player.x + player.r > c.r) { die(); return; }
+
+  // spawn ahead (below the screen)
+  const ahead = depth + H;
+  while (nextRock < ahead) {
+    const cc = caveAt(nextRock), r = 14 + Math.random() * 22 + Math.min(16, depth / 3000);
+    if (cc.r - cc.l > 2 * r + 80) rocks.push({ x: cc.l + r + Math.random() * (cc.r - cc.l - 2 * r), y: nextRock, r, rot: Math.random() * 6 });
+    nextRock += Math.max(120, 330 - depth / 120) * (0.6 + Math.random() * 0.8);
+  }
+  while (nextFly < ahead) {
+    const cc = caveAt(nextFly);
+    flies.push({ x: cc.l + 30 + Math.random() * (cc.r - cc.l - 60), y: nextFly, ph: Math.random() * 6 });
+    nextFly += 260 + Math.random() * 260 + depth / 300;
+  }
+  while (nextGem < ahead) {
+    const cc = caveAt(nextGem);
+    gems.push({ x: cc.l + 30 + Math.random() * (cc.r - cc.l - 60), y: nextGem });
+    nextGem += 2500 + Math.random() * 2500;
+  }
+  const behind = depth - H;
+  rocks = rocks.filter(r => r.y > behind); flies = flies.filter(f => f.y > behind && !f.got); gems = gems.filter(g => g.y > behind && !g.got);
+
+  for (const r of rocks) {
+    const dx = r.x - player.x, dy = screenY(r.y) - player.y;
+    if (dx * dx + dy * dy < (r.r + player.r - 3) ** 2) { die(); return; }
+  }
+  for (const f of flies) {
+    f.ph += dt * 3;
+    const fx = f.x + Math.sin(f.ph) * 10, dx = fx - player.x, dy = screenY(f.y) - player.y;
+    if (dx * dx + dy * dy < (player.r + 16) ** 2) {
+      f.got = true; light = Math.min(1, light + 0.2); sfx.firefly(); burst(fx, screenY(f.y), "#d8ff8a", 14);
+    }
+  }
+  for (const g of gems) {
+    const dx = g.x - player.x, dy = screenY(g.y) - player.y;
+    if (dx * dx + dy * dy < (player.r + 16) ** 2) {
+      g.got = true; gemCount++; depth += 0; light = 1; sfx.gem(); burst(g.x, screenY(g.y), "#8ad8ff", 24, 220);
+    }
+  }
+  // ember trail
+  if (Math.random() < 0.6) parts.push({ x: player.x + (Math.random() - 0.5) * 6, y: player.y + 8, vx: (Math.random() - 0.5) * 20, vy: 60 + Math.random() * 40, life: 0.5, max: 0.5, color: "#ffb347" });
+}
+
+// ---------- draw ----------
+function drawCave() {
+  // rock walls drawn as filled polygons on both sides
+  const step = 16;
+  ctx.fillStyle = "#2a2f3f";
+  for (const side of ["l", "r"]) {
+    ctx.beginPath();
+    ctx.moveTo(side === "l" ? 0 : W, -20);
+    for (let sy = -20; sy <= H + 20; sy += step) {
+      const cc = caveAt(worldY(sy));
+      ctx.lineTo(cc[side] + (side === "l" ? -1 : 1) * noise(worldY(sy) / 40) * 10, sy);
+    }
+    ctx.lineTo(side === "l" ? 0 : W, H + 20);
+    ctx.fill();
+  }
+  // wall edge highlight
+  ctx.strokeStyle = "#6a7391"; ctx.lineWidth = 3;
+  for (const side of ["l", "r"]) {
+    ctx.beginPath();
+    for (let sy = -20; sy <= H + 20; sy += step) {
+      const cc = caveAt(worldY(sy)), x = cc[side] + (side === "l" ? -1 : 1) * noise(worldY(sy) / 40) * 10;
+      sy === -20 ? ctx.moveTo(x, sy) : ctx.lineTo(x, sy);
+    }
+    ctx.stroke();
+  }
+}
+
+function drawRock(r) {
+  const y = screenY(r.y);
+  ctx.save(); ctx.translate(r.x, y); ctx.rotate(r.rot);
+  ctx.fillStyle = "#3a4154"; ctx.strokeStyle = "#7b85a6"; ctx.lineWidth = 2;
+  ctx.beginPath();
+  for (let i = 0; i < 9; i++) {
+    const a = i / 9 * Math.PI * 2, rr = r.r * (0.82 + hash(i + r.y) * 0.3);
+    i ? ctx.lineTo(Math.cos(a) * rr, Math.sin(a) * rr) : ctx.moveTo(Math.cos(a) * rr, Math.sin(a) * rr);
+  }
+  ctx.closePath(); ctx.fill(); ctx.stroke(); ctx.restore();
+}
+
+function draw(now) {
+  ctx.save();
+  if (shake) ctx.translate((Math.random() - 0.5) * shake, (Math.random() - 0.5) * shake);
+  ctx.fillStyle = "#121521"; ctx.fillRect(-20, -20, W + 40, H + 40);
+
+  const playing = state !== ST.TITLE;
+  if (playing) {
+    drawCave();
+    rocks.forEach(drawRock);
+    for (const g of gems) {
+      const y = screenY(g.y), s = 11 + Math.sin(now / 200) * 2;
+      ctx.fillStyle = "#8ad8ff"; ctx.beginPath();
+      ctx.moveTo(g.x, y - s); ctx.lineTo(g.x + s * 0.8, y); ctx.lineTo(g.x, y + s); ctx.lineTo(g.x - s * 0.8, y); ctx.fill();
+    }
+  }
+
+  // darkness layer with light holes
+  const rad = 90 + light * 250;
+  dctx.globalCompositeOperation = "source-over";
+  dctx.fillStyle = "rgba(2,3,6,0.95)"; dctx.fillRect(0, 0, W, H);
+  dctx.globalCompositeOperation = "destination-out";
+  const hole = (x, y, r, a = 1) => {
+    const g = dctx.createRadialGradient(x, y, 0, x, y, r);
+    g.addColorStop(0, `rgba(0,0,0,${a})`); g.addColorStop(0.6, `rgba(0,0,0,${a * 0.9})`); g.addColorStop(1, "rgba(0,0,0,0)");
+    dctx.fillStyle = g; dctx.beginPath(); dctx.arc(x, y, r, 0, Math.PI * 2); dctx.fill();
+  };
+  if (playing && state !== ST.OVER) hole(player.x, player.y, rad * (0.97 + Math.sin(now / 90) * 0.03));
+  if (state === ST.OVER) hole(player.x, player.y, 140, 0.6);
+  if (playing) for (const f of flies) hole(f.x + Math.sin(f.ph) * 10, screenY(f.y), 38, 0.7);
+  if (playing) for (const g of gems) hole(g.x, screenY(g.y), 50, 0.6);
+  if (!playing) hole(W / 2, H * 0.42, 260, 0.9);
+  ctx.drawImage(dark, 0, 0);
+  if (playing && state !== ST.OVER) { // warm tint inside the light
+    const wg = ctx.createRadialGradient(player.x, player.y, 0, player.x, player.y, rad);
+    wg.addColorStop(0, "rgba(255,180,80,0.16)"); wg.addColorStop(1, "rgba(255,180,80,0)");
+    ctx.fillStyle = wg; ctx.fillRect(0, 0, W, H);
+  }
+
+  // things that glow above darkness
+  if (playing) {
+    for (const f of flies) {
+      const x = f.x + Math.sin(f.ph) * 10, y = screenY(f.y);
+      ctx.fillStyle = "rgba(216,255,138,0.25)"; ctx.beginPath(); ctx.arc(x, y, 10, 0, 7); ctx.fill();
+      ctx.fillStyle = "#e9ffb8"; ctx.beginPath(); ctx.arc(x, y, 3.5, 0, 7); ctx.fill();
+    }
+  }
+  for (const p of parts) {
+    ctx.globalAlpha = Math.max(0, p.life / p.max); ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, 2.2, 0, 7); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  if (state === ST.PLAY || state === ST.PAUSE) drawLantern(player.x, player.y, now);
+  if (state === ST.TITLE) drawLantern(W / 2, H * 0.42 + Math.sin(now / 500) * 8, now);
+  ctx.restore();
+
+  drawUI(now);
+}
+
+function drawLantern(x, y, now) {
+  ctx.fillStyle = "rgba(255,190,90,0.18)"; ctx.beginPath(); ctx.arc(x, y, 26, 0, 7); ctx.fill();
+  ctx.fillStyle = "#3a2a1a"; ctx.fillRect(x - 6, y - 19, 12, 5);
+  ctx.strokeStyle = "#3a2a1a"; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(x, y - 21, 5, Math.PI, 0); ctx.stroke();
+  ctx.fillStyle = "#ffcf6e"; ctx.beginPath(); ctx.ellipse(x, y, 10, 13, 0, 0, 7); ctx.fill();
+  ctx.fillStyle = "#fff4cf"; ctx.beginPath(); ctx.ellipse(x, y + 2 + Math.sin(now / 70), 4, 6, 0, 0, 7); ctx.fill();
+  ctx.fillStyle = "#3a2a1a"; ctx.fillRect(x - 7, y + 12, 14, 4);
+}
+
+function text(s, x, y, size, color = "#e8e6df", align = "center", weight = "700") {
+  ctx.font = `${weight} ${size}px system-ui,-apple-system,Segoe UI,sans-serif`;
+  ctx.textAlign = align; ctx.fillStyle = color; ctx.fillText(s, x, y);
+}
+
+function drawUI(now) {
+  // mute toggle
+  text(muted ? "🔇" : "🔊", W - 34, 46, 26);
+  if (state === ST.TITLE) {
+    text("LANTERN", W / 2, H * 0.2, 64, "#ffcf6e");
+    text("DRIFT", W / 2, H * 0.2 + 64, 64, "#ffcf6e");
+    text("Sink into the dark. Don't let your light go out.", W / 2, H * 0.6, 20, "#b9b6ab", "center", "400");
+    text("Drag, or use arrow keys / WASD", W / 2, H * 0.6 + 34, 18, "#8d8a80", "center", "400");
+    text("Fireflies refill your light · Crystals fill it completely", W / 2, H * 0.6 + 62, 18, "#8d8a80", "center", "400");
+    ctx.globalAlpha = 0.6 + Math.sin(now / 300) * 0.4;
+    text("TAP OR PRESS SPACE TO START", W / 2, H * 0.8, 24);
+    ctx.globalAlpha = 1;
+    if (best) text(`BEST  ${best} m`, W / 2, H * 0.86, 18, "#8d8a80", "center", "600");
+    return;
+  }
+  const score = Math.floor(depth / 10);
+  text(`${score} m`, 24, 48, 32, "#e8e6df", "left");
+  text(`BEST ${best} m`, 24, 76, 15, "#8d8a80", "left", "600");
+  // light meter
+  const bw = 180, bx = W / 2 - bw / 2;
+  ctx.fillStyle = "#1e2230"; ctx.fillRect(bx, 30, bw, 10);
+  ctx.fillStyle = light < 0.25 ? (Math.floor(now / 200) % 2 ? "#ff6b4a" : "#ffb347") : "#ffcf6e";
+  ctx.fillRect(bx, 30, bw * light, 10);
+  text("LIGHT", W / 2, 60, 12, "#8d8a80", "center", "600");
+  if (gemCount) text(`◆ ${gemCount}`, W - 80, 48, 20, "#8ad8ff", "right");
+
+  if (state === ST.PAUSE) {
+    ctx.fillStyle = "rgba(0,0,0,0.55)"; ctx.fillRect(0, 0, W, H);
+    text("PAUSED", W / 2, H / 2, 48); text("Tap or press space", W / 2, H / 2 + 40, 20, "#b9b6ab", "center", "400");
+  }
+  if (state === ST.OVER) {
+    ctx.fillStyle = "rgba(0,0,0,0.5)"; ctx.fillRect(0, 0, W, H);
+    text(light <= 0 ? "YOUR LIGHT WENT OUT" : "CRASHED", W / 2, H * 0.4, 36, "#ffcf6e");
+    text(`${score} m`, W / 2, H * 0.4 + 70, 64);
+    text(score >= best && score > 0 ? "NEW BEST!" : `BEST ${best} m`, W / 2, H * 0.4 + 110, 22, "#8ad8ff", "center", "600");
+    if (performance.now() - overAt > 600) text("TAP OR PRESS SPACE TO RETRY", W / 2, H * 0.72, 22);
+  }
+}
+
+let last = performance.now();
+function loop(now) {
+  const dt = Math.min(0.033, (now - last) / 1000); last = now;
+  update(dt); draw(now);
+  requestAnimationFrame(loop);
+}
+reset(); state = ST.TITLE;
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
